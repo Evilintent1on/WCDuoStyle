@@ -547,18 +547,59 @@ static void WCDHookBarItemDidMoveToSuperview(id self, SEL selector) {
     WCDEnhanceBarItemView(self);
 }
 
+// Fork patch v2: detect the redesign's own native glass near a view, so our
+// capsule can step aside instead of stacking on top of it.
+static BOOL WCDPatchSubtreeHasNativeGlass(UIView *root, UIView *skip, int depth) {
+    if (!root || root == skip || depth > 6) return NO;
+    if ([root isKindOfClass:WCDFauxGlassView.class]) return NO;
+    if ([root isKindOfClass:UIVisualEffectView.class]) {
+        UIVisualEffect *effect = ((UIVisualEffectView *)root).effect;
+        if (effect && [NSStringFromClass(effect.class) containsString:@"Glass"]) return YES;
+    }
+    for (UIView *sub in root.subviews) {
+        if (WCDPatchSubtreeHasNativeGlass(sub, skip, depth + 1)) return YES;
+    }
+    return NO;
+}
+
+static BOOL WCDPatchAncestorHasNativeGlass(UIView *view) {
+    UIView *cur = view.superview;
+    int depth = 0;
+    while (cur && depth < 8) {
+        // Only header-sized containers: never scan the page or window subtree.
+        if (CGRectGetHeight(cur.bounds) >= 130.0) break;
+        if (WCDPatchSubtreeHasNativeGlass(cur, view, 0)) return YES;
+        if ([cur isKindOfClass:UINavigationBar.class]) break;
+        cur = cur.superview;
+        depth++;
+    }
+    return NO;
+}
+
 static void WCDHookRightTopMenuLayout(id self, SEL selector) {
     ((void (*)(id, SEL))WCDOriginalRightTopMenuLayout)(self, selector);
     // Fork patch: with the contact-list search-bar header the "+" button is
     // not inside a _UIButtonBarStackView, so the standard path skips it.
-    if (WCDIsInsideNavigationButtonBar(self)) WCDEnhanceBarItemView(self);
-    else WCDAttachButtonGlass(self);
+    if (WCDIsInsideNavigationButtonBar(self)) { WCDEnhanceBarItemView(self); return; }
+    // v2: while the main frame scrolls, the redesign's own glass pill shows
+    // around the search/"+" pair; drop our capsule then instead of doubling.
+    if (WCDPatchAncestorHasNativeGlass(self)) {
+        WCDFauxGlassView *mine = WCDOwnedGlass(self);
+        if (mine) [mine removeFromSuperview];
+        return;
+    }
+    WCDAttachButtonGlass(self);
 }
 
 static void WCDHookRightTopMenuDidMove(id self, SEL selector) {
     ((void (*)(id, SEL))WCDOriginalRightTopMenuDidMove)(self, selector);
-    if (WCDIsInsideNavigationButtonBar(self)) WCDEnhanceBarItemView(self);
-    else WCDAttachButtonGlass(self);
+    if (WCDIsInsideNavigationButtonBar(self)) { WCDEnhanceBarItemView(self); return; }
+    if (WCDPatchAncestorHasNativeGlass(self)) {
+        WCDFauxGlassView *mine = WCDOwnedGlass(self);
+        if (mine) [mine removeFromSuperview];
+        return;
+    }
+    WCDAttachButtonGlass(self);
 }
 
 // Fork patch: Moments header buttons (back / camera). The timeline page has
@@ -576,14 +617,16 @@ static BOOL WCDPatchIsInsideScrollView(UIView *view) {
     return NO;
 }
 
-static void WCDPatchCollectButtons(UIView *root, UIView *anchor, NSMutableArray<UIView *> *out, int depth) {
+static void WCDPatchCollectButtons(UIView *root, UIView *anchor, NSMutableArray<UIView *> *out, int depth, BOOL scrollOK) {
     if (!root || depth > 8 || root.hidden || root.alpha < 0.01) return;
     for (UIView *sub in root.subviews) {
         if ([sub isKindOfClass:WCDFauxGlassView.class]) continue;
         BOOL isControl = [sub isKindOfClass:UIControl.class];
-        BOOL isBarItemView = [NSStringFromClass(sub.class) isEqualToString:@"MMBarItemCustomView"];
-        if ((isControl || isBarItemView) && !CGRectIsEmpty(sub.bounds) &&
-            !WCDPatchIsInsideScrollView(sub)) {
+        NSString *subCls = NSStringFromClass(sub.class);
+        BOOL isBarItemView = [subCls isEqualToString:@"MMBarItemCustomView"];
+        BOOL namedButton = [subCls containsString:@"Button"] || [subCls containsString:@"Btn"];
+        if ((isControl || isBarItemView || namedButton) && !CGRectIsEmpty(sub.bounds) &&
+            (scrollOK || !WCDPatchIsInsideScrollView(sub))) {
             if (!sub.window || !anchor.window || sub.window == anchor.window) {
                 CGRect f = [sub convertRect:sub.bounds toView:anchor];
                 if (f.size.width >= 14.0 && f.size.width <= 84.0 &&
@@ -593,17 +636,41 @@ static void WCDPatchCollectButtons(UIView *root, UIView *anchor, NSMutableArray<
                 }
             }
         }
-        if (sub.subviews.count) WCDPatchCollectButtons(sub, anchor, out, depth + 1);
+        if (sub.subviews.count) WCDPatchCollectButtons(sub, anchor, out, depth + 1, scrollOK);
     }
+}
+
+static UIScrollView *WCDPatchLargestScrollView(UIView *root, int depth) {
+    if (!root || depth > 6) return nil;
+    UIScrollView *best = nil;
+    CGFloat bestArea = 0;
+    for (UIView *sub in root.subviews) {
+        if ([sub isKindOfClass:UIScrollView.class]) {
+            CGFloat area = CGRectGetWidth(sub.bounds) * CGRectGetHeight(sub.bounds);
+            if (area > bestArea) { bestArea = area; best = (UIScrollView *)sub; }
+        }
+        UIScrollView *nested = WCDPatchLargestScrollView(sub, depth + 1);
+        if (nested) {
+            CGFloat area = CGRectGetWidth(nested.bounds) * CGRectGetHeight(nested.bounds);
+            if (area > bestArea) { bestArea = area; best = nested; }
+        }
+    }
+    return best;
 }
 
 static void WCDPatchTimeLineButtons(UIViewController *vc) {
     UIView *anchor = vc.view;
     if (!anchor || !anchor.window) return;
     NSMutableArray<UIView *> *candidates = [NSMutableArray array];
+    // v2: candidates inside the scroll area (the cover header layer) only
+    // count while the list sits at the very top, so message-cell buttons
+    // scrolled into the top zone can never be mistaken for header buttons.
+    UIScrollView *mainScroll = WCDPatchLargestScrollView(anchor, 0);
+    BOOL scrollOK = !mainScroll ||
+        mainScroll.contentOffset.y <= -mainScroll.adjustedContentInset.top + 1.0;
     UINavigationBar *navBar = vc.navigationController.navigationBar;
-    if (navBar) WCDPatchCollectButtons(navBar, anchor, candidates, 0);
-    WCDPatchCollectButtons(anchor, anchor, candidates, 0);
+    if (navBar) WCDPatchCollectButtons(navBar, anchor, candidates, 0, YES);
+    WCDPatchCollectButtons(anchor, anchor, candidates, 0, scrollOK);
     if (!candidates.count) return;
     CGFloat width = CGRectGetWidth(anchor.bounds);
     UIView *leftmost = nil;
@@ -623,6 +690,65 @@ static void WCDPatchTimeLineButtons(UIViewController *vc) {
 static void WCDHookTimeLineLayoutSubviews(id self, SEL selector) {
     ((void (*)(id, SEL))WCDOriginalTimeLineLayout)(self, selector);
     WCDPatchTimeLineButtons((UIViewController *)self);
+}
+
+// Fork patch v2: glass capsule behind the chat page's top title (the contact
+// name). The redesign glasses the chat bar's buttons but leaves the centered
+// name bare. The capsule is sized from the title label itself and re-synced
+// on every layout, so it follows title changes.
+static IMP WCDOriginalMsgContentLayout;
+
+static UILabel *WCDPatchFindTitleLabel(UIView *root, CGFloat barMidX, CGFloat barWidth, NSString *title, int depth) {
+    if (!root || depth > 6 || root.hidden || root.alpha < 0.01) return nil;
+    UILabel *best = nil;
+    for (UIView *sub in root.subviews) {
+        UILabel *nested = WCDPatchFindTitleLabel(sub, barMidX, barWidth, title, depth + 1);
+        if (nested) {
+            if (title.length > 0 && [nested.text isEqualToString:title]) return nested;
+            if (!best) best = nested;
+        }
+        if ([sub isKindOfClass:UILabel.class]) {
+            UILabel *label = (UILabel *)sub;
+            if (label.text.length > 0 && label.bounds.size.height >= 12.0 && label.bounds.size.height <= 32.0) {
+                CGFloat midX = CGRectGetMidX([label convertRect:label.bounds toView:label.window]);
+                if (fabs(midX - barMidX) <= barWidth * 0.14) {
+                    if (title.length > 0 && [label.text isEqualToString:title]) return label;
+                    if (!best) best = label;
+                }
+            }
+        }
+    }
+    return best;
+}
+
+static void WCDPatchChatTitle(UIViewController *vc) {
+    UINavigationBar *navBar = vc.navigationController.navigationBar;
+    if (!navBar || !navBar.window) return;
+    CGFloat barWidth = CGRectGetWidth(navBar.bounds);
+    if (barWidth < 50.0) return;
+    CGFloat barMidX = CGRectGetMidX([navBar convertRect:navBar.bounds toView:navBar.window]);
+    UILabel *label = WCDPatchFindTitleLabel(navBar, barMidX, barWidth, vc.navigationItem.title, 0);
+    if (!label || !label.superview) return;
+    UIView *host = label.superview;
+    CGRect lf = label.frame;
+    CGFloat pillH = 36.0;
+    CGFloat pillW = lf.size.width + 24.0;
+    CGRect target = CGRectMake(CGRectGetMidX(lf) - pillW * 0.5,
+                               CGRectGetMidY(lf) - pillH * 0.5, pillW, pillH);
+    WCDFauxGlassView *glass = WCDOwnedGlass(host);
+    if (!glass) {
+        glass = [[WCDFauxGlassView alloc] initWithFrame:target];
+        NSUInteger labelIndex = [host.subviews indexOfObject:label];
+        [host insertSubview:glass atIndex:(labelIndex == NSNotFound ? 0 : labelIndex)];
+    }
+    glass.glassCornerRadius = pillH * 0.5;
+    if (!CGRectEqualToRect(glass.frame, target)) glass.frame = target;
+    [glass setNeedsLayout];
+}
+
+static void WCDHookMsgContentLayoutSubviews(id self, SEL selector) {
+    ((void (*)(id, SEL))WCDOriginalMsgContentLayout)(self, selector);
+    WCDPatchChatTitle((UIViewController *)self);
 }
 
 #pragma mark - Floating Glass Tab Bar (iOS < 26)
@@ -1639,6 +1765,13 @@ static unsigned WCDInstallLowIOSGlassHooks(void) {
     if (timeLineVCClass) {
         installed += WCDInstallMethod(timeLineVCClass, @selector(viewDidLayoutSubviews),
                                       (IMP)WCDHookTimeLineLayoutSubviews, &WCDOriginalTimeLineLayout,
+                                      @encode(void), 2, NULL);
+    }
+    // Fork patch v2: glass capsule behind the chat page's top title.
+    Class msgContentVCClass = NSClassFromString(@"BaseMsgContentViewController");
+    if (msgContentVCClass) {
+        installed += WCDInstallMethod(msgContentVCClass, @selector(viewDidLayoutSubviews),
+                                      (IMP)WCDHookMsgContentLayoutSubviews, &WCDOriginalMsgContentLayout,
                                       @encode(void), 2, NULL);
     }
     WCDInputToolViewBarClass = NSClassFromString(@"InputToolViewBar");
