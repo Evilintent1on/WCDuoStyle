@@ -49,6 +49,9 @@ static Class WCDRightTopMenuBtnClass;
 static IMP WCDOriginalRightTopMenuLayout;
 static IMP WCDOriginalRightTopMenuDidMove;
 
+// Fork patch: Moments (WCTimeLineViewController) header buttons
+static IMP WCDOriginalTimeLineLayout;
+
 static Class WCDTabBarClass;
 static IMP WCDOriginalTabBarLayout;
 static IMP WCDOriginalTabBarSetSelectedItem;
@@ -271,6 +274,30 @@ static WCDFauxGlassView *WCDAttachFauxGlass(UIView *host, CGRect targetFrame, CG
         [host sendSubviewToBack:glass];
     }
     return glass;
+}
+
+// Fork patch: force a glass capsule behind a button the Duo redesign leaves
+// bare. WCDEnhanceBarItemView only handles views inside a _UIButtonBarStackView
+// in a UINavigationBar; the home "+" button (contact-list search-bar header)
+// and the Moments header buttons live outside one, so they never get glass.
+// Glass only: no size, position or content changes.
+static void WCDAttachButtonGlass(UIView *button) {
+    if (!button || button.hidden || button.alpha < 0.01) return;
+    CGRect bounds = button.bounds;
+    if (bounds.size.width < 12.0 || bounds.size.height < 12.0 ||
+        bounds.size.width > 96.0 || bounds.size.height > 72.0) return;
+    button.clipsToBounds = NO;
+    CGRect target;
+    if (bounds.size.width >= 35.0 && bounds.size.height >= 35.0) {
+        target = bounds;
+    } else {
+        CGFloat pillH = 36.0;
+        CGFloat pillW = (bounds.size.width <= 28.0) ? 36.0 : (bounds.size.width + 16.0);
+        target = CGRectMake(floor((bounds.size.width - pillW) * 0.5),
+                            floor((bounds.size.height - pillH) * 0.5),
+                            pillW, pillH);
+    }
+    WCDAttachFauxGlass(button, target, MIN(target.size.width, target.size.height) * 0.5);
 }
 
 #pragma mark - Visual Switches
@@ -522,12 +549,80 @@ static void WCDHookBarItemDidMoveToSuperview(id self, SEL selector) {
 
 static void WCDHookRightTopMenuLayout(id self, SEL selector) {
     ((void (*)(id, SEL))WCDOriginalRightTopMenuLayout)(self, selector);
-    WCDEnhanceBarItemView(self);
+    // Fork patch: with the contact-list search-bar header the "+" button is
+    // not inside a _UIButtonBarStackView, so the standard path skips it.
+    if (WCDIsInsideNavigationButtonBar(self)) WCDEnhanceBarItemView(self);
+    else WCDAttachButtonGlass(self);
 }
 
 static void WCDHookRightTopMenuDidMove(id self, SEL selector) {
     ((void (*)(id, SEL))WCDOriginalRightTopMenuDidMove)(self, selector);
-    WCDEnhanceBarItemView(self);
+    if (WCDIsInsideNavigationButtonBar(self)) WCDEnhanceBarItemView(self);
+    else WCDAttachButtonGlass(self);
+}
+
+// Fork patch: Moments header buttons (back / camera). The timeline page has
+// no hooks upstream; its top buttons are custom chrome over the cover, not
+// standard bar items. Scan the navigation bar and the top strip of the page
+// for the leftmost / rightmost small controls and back each with glass.
+static BOOL WCDPatchIsInsideScrollView(UIView *view) {
+    UIView *cur = view.superview;
+    int depth = 0;
+    while (cur && depth < 10) {
+        if ([cur isKindOfClass:UIScrollView.class]) return YES;
+        cur = cur.superview;
+        depth++;
+    }
+    return NO;
+}
+
+static void WCDPatchCollectButtons(UIView *root, UIView *anchor, NSMutableArray<UIView *> *out, int depth) {
+    if (!root || depth > 8 || root.hidden || root.alpha < 0.01) return;
+    for (UIView *sub in root.subviews) {
+        if ([sub isKindOfClass:WCDFauxGlassView.class]) continue;
+        BOOL isControl = [sub isKindOfClass:UIControl.class];
+        BOOL isBarItemView = [NSStringFromClass(sub.class) isEqualToString:@"MMBarItemCustomView"];
+        if ((isControl || isBarItemView) && !CGRectIsEmpty(sub.bounds) &&
+            !WCDPatchIsInsideScrollView(sub)) {
+            if (!sub.window || !anchor.window || sub.window == anchor.window) {
+                CGRect f = [sub convertRect:sub.bounds toView:anchor];
+                if (f.size.width >= 14.0 && f.size.width <= 84.0 &&
+                    f.size.height >= 14.0 && f.size.height <= 64.0 &&
+                    CGRectGetMinY(f) < 150.0 && ![out containsObject:sub]) {
+                    [out addObject:sub];
+                }
+            }
+        }
+        if (sub.subviews.count) WCDPatchCollectButtons(sub, anchor, out, depth + 1);
+    }
+}
+
+static void WCDPatchTimeLineButtons(UIViewController *vc) {
+    UIView *anchor = vc.view;
+    if (!anchor || !anchor.window) return;
+    NSMutableArray<UIView *> *candidates = [NSMutableArray array];
+    UINavigationBar *navBar = vc.navigationController.navigationBar;
+    if (navBar) WCDPatchCollectButtons(navBar, anchor, candidates, 0);
+    WCDPatchCollectButtons(anchor, anchor, candidates, 0);
+    if (!candidates.count) return;
+    CGFloat width = CGRectGetWidth(anchor.bounds);
+    UIView *leftmost = nil;
+    UIView *rightmost = nil;
+    CGFloat leftMid = CGFLOAT_MAX;
+    CGFloat rightMid = -CGFLOAT_MAX;
+    for (UIView *candidate in candidates) {
+        CGRect f = [candidate convertRect:candidate.bounds toView:anchor];
+        CGFloat midX = CGRectGetMidX(f);
+        if (midX < width * 0.3 && midX < leftMid) { leftMid = midX; leftmost = candidate; }
+        if (midX > width * 0.7 && midX > rightMid) { rightMid = midX; rightmost = candidate; }
+    }
+    if (leftmost) WCDAttachButtonGlass(leftmost);
+    if (rightmost && rightmost != leftmost) WCDAttachButtonGlass(rightmost);
+}
+
+static void WCDHookTimeLineLayoutSubviews(id self, SEL selector) {
+    ((void (*)(id, SEL))WCDOriginalTimeLineLayout)(self, selector);
+    WCDPatchTimeLineButtons((UIViewController *)self);
 }
 
 #pragma mark - Floating Glass Tab Bar (iOS < 26)
@@ -1537,6 +1632,13 @@ static unsigned WCDInstallLowIOSGlassHooks(void) {
                                       @encode(void), 2, NULL);
         installed += WCDInstallMethod(WCDRightTopMenuBtnClass, @selector(didMoveToSuperview),
                                       (IMP)WCDHookRightTopMenuDidMove, &WCDOriginalRightTopMenuDidMove,
+                                      @encode(void), 2, NULL);
+    }
+    // Fork patch: Moments header buttons (back / camera) get glass capsules.
+    Class timeLineVCClass = NSClassFromString(@"WCTimeLineViewController");
+    if (timeLineVCClass) {
+        installed += WCDInstallMethod(timeLineVCClass, @selector(viewDidLayoutSubviews),
+                                      (IMP)WCDHookTimeLineLayoutSubviews, &WCDOriginalTimeLineLayout,
                                       @encode(void), 2, NULL);
     }
     WCDInputToolViewBarClass = NSClassFromString(@"InputToolViewBar");
