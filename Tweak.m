@@ -751,6 +751,55 @@ static void WCDHookMsgContentLayoutSubviews(id self, SEL selector) {
     WCDPatchChatTitle((UIViewController *)self);
 }
 
+// Fork patch v3: unread badges vanish from the tab bar with the Duo custom
+// bar on 8.0.79. Likely the floating capsule's item views clip the badge
+// (it sits half outside the icon) or a later sibling covers it. Repair is
+// display-only: un-clip the chain from the item view down to the badge and
+// raise the badge inside its parent. Badge visibility state is untouched,
+// so items without unread never gain a badge.
+static IMP WCDOriginalMMTabBarLayout;
+
+static void WCDPatchBadgeInItemView(UIView *itemView) {
+    NSMutableArray<UIView *> *stack = [NSMutableArray arrayWithObject:itemView];
+    while (stack.count) {
+        UIView *view = stack.lastObject;
+        [stack removeLastObject];
+        if ([NSStringFromClass(view.class) containsString:@"Badge"]) {
+            UIView *cur = view;
+            while (cur && cur != itemView) {
+                cur.clipsToBounds = NO;
+                cur = cur.superview;
+            }
+            itemView.clipsToBounds = NO;
+            if (view.superview) [view.superview bringSubviewToFront:view];
+            continue;
+        }
+        for (UIView *sub in view.subviews) [stack addObject:sub];
+    }
+}
+
+static void WCDHookMMTabBarLayoutSubviews(id self, SEL selector) {
+    ((void (*)(id, SEL))WCDOriginalMMTabBarLayout)(self, selector);
+    UITabBar *bar = (UITabBar *)self;
+    NSArray *itemViews = nil;
+    SEL itemViewsSel = @selector(tabBarItemViews);
+    if ([bar respondsToSelector:itemViewsSel]) {
+        id views = ((id (*)(id, SEL))objc_msgSend)(bar, itemViewsSel);
+        if ([views isKindOfClass:NSArray.class]) itemViews = views;
+    }
+    if (itemViews.count) {
+        for (UIView *itemView in itemViews) {
+            if ([itemView isKindOfClass:UIView.class]) WCDPatchBadgeInItemView(itemView);
+        }
+    } else {
+        for (UIView *sub in bar.subviews) {
+            if ([NSStringFromClass(sub.class) containsString:@"TabBarItemView"]) {
+                WCDPatchBadgeInItemView(sub);
+            }
+        }
+    }
+}
+
 #pragma mark - Floating Glass Tab Bar (iOS < 26)
 
 static void WCDEnhanceTabBar(UITabBar *tabBar) {
@@ -1765,6 +1814,13 @@ static unsigned WCDInstallLowIOSGlassHooks(void) {
     if (timeLineVCClass) {
         installed += WCDInstallMethod(timeLineVCClass, @selector(viewDidLayoutSubviews),
                                       (IMP)WCDHookTimeLineLayoutSubviews, &WCDOriginalTimeLineLayout,
+                                      @encode(void), 2, NULL);
+    }
+    // Fork patch v3: keep tab bar unread badges visible under the Duo bar.
+    Class mmTabBarClass = NSClassFromString(@"MMTabBar");
+    if (mmTabBarClass) {
+        installed += WCDInstallMethod(mmTabBarClass, @selector(layoutSubviews),
+                                      (IMP)WCDHookMMTabBarLayoutSubviews, &WCDOriginalMMTabBarLayout,
                                       @encode(void), 2, NULL);
     }
     // Fork patch v2: glass capsule behind the chat page's top title.
